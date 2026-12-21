@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Boucles de course</title>
+<meta name="description" content="Génère des parcours de course à pied autour de chez toi selon la distance et le dénivelé voulus, en privilégiant de vraies montées.">
+<meta name="theme-color" content="#ff4d2e">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Boucles">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Boucles de course</h1>
+  <p>Distance, dénivelé, vraies montées : l'app cherche le parcours autour de toi.</p>
+</header>
+
+<div id="map" aria-label="Carte"></div>
+
+<section id="panel">
+  <form id="f" autocomplete="off">
+    <label class="full">Départ
+      <span class="row">
+        <input id="addr" placeholder="Adresse, ou touche la carte">
+        <button type="button" id="geo" class="icon" aria-label="Utiliser ma position" title="Ma position">
+          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="12" cy="12" r="4" fill="currentColor"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="12" r="7.5" fill="none" stroke="currentColor" stroke-width="2"/></svg>
+        </button>
+      </span>
+    </label>
+
+    <div class="seg full" role="radiogroup" aria-label="Type de séance">
+      <label><input type="radio" name="mode" value="loop" checked><span>Boucle</span></label>
+      <label><input type="radio" name="mode" value="hills"><span>Côtes (répétitions)</span></label>
+    </div>
+
+    <label>Distance (km)<input id="dist" type="number" inputmode="decimal" min="2" max="60" step="0.5" value="15"></label>
+    <label>D+ (m)<input id="dplus" type="number" inputmode="numeric" min="0" max="3000" step="10" value="500"></label>
+    <label>Terrain
+      <select id="terrain"><option value="mixed">Mixte</option><option value="trail">Chemins</option><option value="road">Route</option></select>
+    </label>
+    <label>Tolérance
+      <select id="tol"><option value="1">± 1 km</option><option value="0.5">± 0,5 km</option></select>
+    </label>
+    <label class="full" id="prioL">Priorité aux grosses montées <output id="prioV">70 %</output>
+      <input id="prio" type="range" min="0" max="100" step="10" value="70">
+    </label>
+    <div class="full row wrap" id="pinRow">
+      <button type="button" id="pinBtn" aria-pressed="false">Épingler un passage</button>
+      <button type="button" id="pinClear" class="ghost">Effacer les épingles</button>
+    </div>
+    <p class="hint full" id="hillsHint" hidden>Touche une montée orange sur la carte pour la choisir, sinon l'app prend la meilleure.</p>
+    <div class="full row">
+      <button class="go" id="go" type="submit">Générer</button>
+      <button type="button" id="more" class="ghost" disabled>Autres propositions</button>
+    </div>
+  </form>
+
+  <p id="status" role="status">Place ton départ : adresse, position, ou touche la carte.</p>
+  <div class="bar" aria-hidden="true"><i id="prog"></i></div>
+  <div id="list"></div>
+  <p class="note">Itinéraires : BRouter (données OpenStreetMap). Relief : Terrain Tiles (SRTM). Carte : OpenTopoMap. Vérifie toujours un parcours avant de partir.</p>
+</section>
+
+<div id="run" hidden>
+  <div id="runTop">
+    <div><b id="runDone">0,0</b><span>km faits</span></div>
+    <div><b id="runLeft">0,0</b><span>km restants</span></div>
+    <div><b id="runUp">0</b><span>m D+ restants</span></div>
+    <button type="button" id="runStop">Terminer</button>
+  </div>
+  <div id="runAlert" hidden>Tu t'écartes du parcours</div>
+  <div id="runMsg"></div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="engine.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
