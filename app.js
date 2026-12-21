@@ -37,7 +37,7 @@
     store.set('start', { ...st.start, label: $('addr').value });
     st.pickedClimb = null;
     status('Départ placé. Recherche des montées autour…');
-    loadTerrain().catch(() => status('Relief indisponible pour le moment : la recherche marchera quand même, sans repérage des montées.'));
+    loadTerrain().catch(e => { console.warn('relief', e); status('Relief indisponible pour le moment : la recherche marchera quand même, sans repérage des montées.'); });
   }
 
   map.on('click', e => {
@@ -96,8 +96,11 @@
     const cv = document.createElement('canvas'); cv.width = cv.height = 256;
     const cx = cv.getContext('2d', { willReadFrequently: true });
     await Promise.all(t.list.map(async ({ tx, ty }) => {
-      const r = await fetch(`${TERRAIN_TILES}/${z}/${tx}/${ty}.png`);
-      if (!r.ok) throw new Error('tuile');
+      let r = null;
+      for (let a = 0; a < 3 && !(r && r.ok); a++) {
+        try { r = await fetch(`${TERRAIN_TILES}/${z}/${tx}/${ty}.png`); } catch (e) { r = null; await new Promise(s => setTimeout(s, 600)); }
+      }
+      if (!r || !r.ok) throw new Error('tuile de relief');
       const bmp = await createImageBitmap(await r.blob());
       return { tx, ty, bmp };
     })).then(list => {
@@ -123,7 +126,7 @@
     climbLayer.clearLayers();
     st.climbs.forEach(c => {
       const on = st.pickedClimb === c;
-      const line = L.polyline([c.b, c.t], { color: '#ff7a00', weight: on ? 9 : 6, opacity: on ? 1 : .7, dashArray: on ? null : '2 8', lineCap: 'round' })
+      const line = L.polyline([c.b, c.t], { color: '#ff7a00', weight: on ? 9 : (c.gain >= E.CLIMB_MIN_GAIN ? 6 : 4), opacity: on ? 1 : .7, dashArray: on ? null : '2 8', lineCap: 'round' })
         .bindTooltip(`Montée ~${Math.round(c.gain)} m, ${Math.round(c.grade * 100)} % en ligne droite`)
         .on('click', ev => {
           L.DomEvent.stopPropagation(ev);
@@ -199,7 +202,68 @@
       const ref = res.slice(0, 4).map(r => ({ ...r.cand, R: r.cand.R * Math.pow(P.D / r.len, 0.9) }));
       res.push(...await pool(ref.map(run), 3, tick));
     }
+    if (P.block && P.H > 0 && st.climbs.length) res.push(...await addEffortBlocks(res, P, tick, run));
     return res;
+  }
+
+  // ---------- bloc d'effort : répétitions d'une montée insérées dans la boucle ----------
+  function nearestIdx(coords, p, step = 1) {
+    let best = 0, bd = Infinity;
+    for (let k = 0; k < coords.length; k += step) { const d = E.hav(p, { lat: coords[k][1], lng: coords[k][0] }); if (d < bd) { bd = d; best = k; } }
+    return { i: best, d: bd };
+  }
+  function withBlock(cand, R, prio, climb, n, coords) {
+    const inner = loopWaypoints(cand, R, prio).filter(p => p !== climb.b && p !== climb.t);
+    // insérer le bloc à l'endroit où la boucle passe le plus près du pied de la montée
+    const jb = nearestIdx(coords, climb.b, 2).i;
+    let at = 0;
+    inner.forEach((p, k) => { if (nearestIdx(coords, p, 3).i <= jb) at = k + 1; });
+    const block = [];
+    for (let k = 0; k < n; k++) block.push(climb.b, climb.t);
+    return [st.start, ...inner.slice(0, at), ...block, ...inner.slice(at), st.start];
+  }
+  async function addEffortBlocks(res, P, tick, run) {
+    res.sort((a, b) => E.score(a, P.D, P.H, P.prio, P.tol) - E.score(b, P.D, P.H, P.prio, P.tol));
+    const bases = [];
+    for (const r of res) {
+      if (r.useful >= P.H * 0.85 || !r.cand) continue;
+      if (bases.some(b => b.cand.theta === r.cand.theta && b.cand.aspect === r.cand.aspect)) continue;
+      // la montée la plus intéressante à moins de 700 m du parcours
+      let pick = null;
+      for (const c of st.climbs) {
+        const d = nearestIdx(r.coords, c.b, 2).d;
+        if (d > 700) continue;
+        const v = Math.min(c.grade, 0.14) * Math.min(c.gain, 120) / (1 + d / 300);
+        if (!pick || v > pick.v) pick = { c, v };
+      }
+      if (pick) bases.push({ r, cand: r.cand, climb: pick.c });
+      if (bases.length === 6) break;
+    }
+    if (!bases.length) return [];
+    status('Ajout d\'un bloc de répétitions pour compléter le D+…');
+    const runBlock = (b, n, R) => async () => {
+      const x = await route(withBlock(b.cand, R, P.prio, b.climb, n, b.r.coords), b.cand.profile);
+      return x && Object.assign(x, { cand: { ...b.cand, R }, hyb: { ...b, n, R } });
+    };
+    const first = bases.map(b => {
+      const g = b.climb.gain * 0.8, cl = b.climb.len * 1.3;
+      const n = Math.max(2, Math.min(20, Math.round((P.H - b.r.useful) / g) + 1));
+      const R = b.cand.R * Math.max(0.25, Math.min(1, (P.D - n * 2 * cl) / b.r.len));
+      return runBlock(b, n, R);
+    });
+    let out = await pool(first, 3, tick);
+    // une correction : nombre de répétitions et taille de la boucle d'après le bloc réellement mesuré
+    out.sort((a, b) => E.score(a, P.D, P.H, P.prio, P.tol) - E.score(b, P.D, P.H, P.prio, P.tol));
+    const fixes = out.slice(0, 4).filter(x => x.block).map(x => {
+      const h = x.hyb, g = x.block.gain;
+      const reps = x.climbs.filter(c => c.repeat), cl = reps.length ? reps.reduce((s, c) => s + c.len, 0) / reps.length : h.climb.len * 1.3;
+      const n = Math.max(2, Math.min(25, h.n + Math.round((P.H - x.useful) / g)));
+      const loopLen = Math.max(500, x.len - h.n * 2 * cl);
+      const R = h.R * Math.max(0.25, Math.min(1.6, (P.D - n * 2 * cl) / loopLen));
+      return runBlock(h, n, R);
+    });
+    if (fixes.length) out.push(...await pool(fixes, 3, tick));
+    return out;
   }
 
   // ---------- recherche : côtes ----------
@@ -238,14 +302,14 @@
   // ---------- lancer ----------
   async function generate(more) {
     if (st.busy) return;
-    const P = { D: +$('dist').value * 1000, H: +$('dplus').value || 0, terrain: $('terrain').value, tol: +$('tol').value, prio: +$('prio').value / 100, mode: mode() };
+    const P = { D: +$('dist').value * 1000, H: +$('dplus').value || 0, terrain: $('terrain').value, tol: +$('tol').value, prio: +$('prio').value / 100, mode: mode(), block: $('block').checked };
     if (!(P.D >= 1000)) { status('Indique une distance d\'au moins 1 km.'); return; }
     if (!st.start) {
       const q = $('addr').value.trim();
       if (!q) { status('Indique un départ : adresse, position, ou touche la carte.'); return; }
       try { const ll = await geocode(q); map.setView([ll.lat, ll.lng], 14); setStart(L.latLng(ll.lat, ll.lng)); } catch (e) { status(e.message); return; }
     }
-    store.set('opts', { dist: $('dist').value, dplus: $('dplus').value, terrain: P.terrain, tol: $('tol').value, prio: $('prio').value, mode: P.mode });
+    store.set('opts', { dist: $('dist').value, dplus: $('dplus').value, terrain: P.terrain, tol: $('tol').value, prio: $('prio').value, mode: P.mode, block: P.block });
     st.busy = true; $('go').disabled = $('more').disabled = true;
     st.seed = more ? st.seed + 1 : Math.floor(Math.random() * 1000);
     clearRoutes(); prog(0.02);
@@ -253,15 +317,17 @@
     try {
       try { await loadTerrain(); } catch (e) { /* relief indisponible : on continue */ }
       let done = 0;
-      const total = P.mode === 'loop' ? 16 + 8 : 12;
+      const total = P.mode === 'loop' ? 16 + 8 + (P.block ? 10 : 0) : 12;
       const tick = () => prog(++done / total);
       const res = P.mode === 'loop' ? await searchLoop(P, tick) : await searchHills(P, tick);
       if (!res.length) throw new Error('Le service d\'itinéraires ne répond pas. Réessaie dans un instant.');
-      res.sort((a, b) => E.score(a, P.D, P.H, P.prio, P.tol) - E.score(b, P.D, P.H, P.prio, P.tol));
+      // d'abord les parcours qui respectent la distance et le D+ demandés, puis les plus proches
+      const ok = r => { const v = E.verdict(r, P.D, P.H, P.tol); return (v.dOk ? 0 : 1) + (v.hOk ? 0 : 1); };
+      res.sort((a, b) => ok(a) - ok(b) || E.score(a, P.D, P.H, P.prio, P.tol) - E.score(b, P.D, P.H, P.prio, P.tol));
       const picked = [];
       for (const r of res) {
         const sig = r.coords.length + ':' + Math.round(r.len / 50);
-        const dup = picked.some(p => p.sig === sig || (r.cand && p.cand && Math.abs(Math.atan2(Math.sin(p.cand.theta - r.cand.theta), Math.cos(p.cand.theta - r.cand.theta))) < 0.4 && p.cand.aspect === r.cand.aspect));
+        const dup = picked.some(p => p.sig === sig || (r.cand && p.cand && Math.abs(Math.atan2(Math.sin(p.cand.theta - r.cand.theta), Math.cos(p.cand.theta - r.cand.theta))) < 0.4 && p.cand.aspect === r.cand.aspect && !!p.block === !!r.block));
         if (!dup) { r.sig = sig; picked.push(r); }
         if (picked.length === 3) break;
       }
@@ -272,7 +338,7 @@
       else {
         const maxU = Math.max(...res.map(r => r.useful));
         msg += `Ta demande n'est pas atteignable exactement ici : le meilleur fait ${km(best.len)} km et ${Math.round(best.useful)} m de D+ en vraies montées.`;
-        if (P.mode === 'loop' && P.H > 0 && maxU < P.H * 0.85 && st.climbs.length) msg += ' Pour plus de D+ utile, essaie le mode Côtes, qui enchaîne les montées.';
+        if (P.mode === 'loop' && !P.block && P.H > 0 && maxU < P.H * 0.85 && st.climbs.length) msg += ' Pour plus de D+ utile, active le bloc d\'effort ou essaie le mode Côtes.';
       }
       status(msg);
       render();
@@ -297,7 +363,8 @@
     const P = st.params;
     $('list').innerHTML = st.results.map((r, i) => {
       const v = E.verdict(r, P.D, P.H, P.tol), c = COLORS[i];
-      const sub = (r.reps ? `${r.reps} × la montée de ~${Math.round(r.plan.g)} m, ` : '') + PROFILE_LABEL[r.profile];
+      const sub = (r.block ? `bloc d'effort : ${r.block.reps} × ${Math.round(r.block.gain)} m de montée, `
+        : r.reps ? `${r.reps} × la montée de ~${Math.round(r.plan.g)} m, ` : '') + PROFILE_LABEL[r.profile];
       return `<article class="res${i === st.sel ? ' on' : ''}" style="--c:${c}" data-i="${i}" tabindex="0">
         <h3>Parcours ${i + 1}</h3><p class="sub">${esc(sub)}</p>
         <div class="kpi">
@@ -399,7 +466,7 @@
   }
   function syncMode() {
     const hills = mode() === 'hills';
-    $('hillsHint').hidden = !hills; $('pinRow').hidden = hills;
+    $('hillsHint').hidden = !hills; $('pinRow').hidden = hills; $('blockL').hidden = hills;
     if (hills && st.pinMode) $('pinBtn').click();
   }
   document.querySelectorAll('input[name=mode]').forEach(r => r.addEventListener('change', syncMode));
@@ -411,6 +478,7 @@
     $('dist').value = o.dist; $('dplus').value = o.dplus; $('terrain').value = o.terrain || 'mixed';
     $('tol').value = o.tol || '1'; $('prio').value = o.prio ?? 70; $('prioV').textContent = $('prio').value + ' %';
     if (o.mode) setMode(o.mode);
+    if (o.block === false) $('block').checked = false;
   }
   st.pins = store.get('pins') || []; drawPins(); syncMode();
   const s = store.get('start');

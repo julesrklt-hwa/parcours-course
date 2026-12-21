@@ -5,6 +5,7 @@
 
   const CLIMB_MIN_GAIN = 60;     // m de D+ d'un seul tenant
   const CLIMB_MIN_GRADE = 0.06;  // pente moyenne minimale
+  const REPEAT_MIN_GAIN = 40;    // une montée plus courte compte si elle est répétée (bloc d'effort)
   const R_E = 6371000;
   const rad = d => d * Math.PI / 180;
 
@@ -55,7 +56,7 @@
   // Repère les montées potentielles autour du départ : paires (bas, haut) assez raides,
   // en ligne droite sur le terrain. La route réelle sera validée ensuite par le routage.
   function findClimbs(dem, start, radiusM, opts = {}) {
-    const step = opts.step || 60, minGain = opts.minGain || CLIMB_MIN_GAIN;
+    const step = opts.step || 60, minGain = opts.minGain || REPEAT_MIN_GAIN;
     const minGrade = opts.minGrade || 0.07, maxLen = opts.maxLen || 1600, minLen = 250;
     const dirs = 16, found = [];
     for (let dy = -radiusM; dy <= radiusM; dy += step) {
@@ -90,7 +91,7 @@
       if (kept.every(k => hav(k.mid, mid) > 700 && hav(k.t, c.t) > 500 && hav(k.b, c.b) > 500)) {
         c.mid = mid; c.fromStart = hav(start, mid); kept.push(c);
       }
-      if (kept.length >= (opts.max || 14)) break;
+      if (kept.length >= (opts.max || 18)) break;
     }
     return kept;
   }
@@ -129,7 +130,7 @@
   function detectClimbs(prof, opts = {}) {
     const minGain = opts.minGain || CLIMB_MIN_GAIN, minGrade = opts.minGrade || CLIMB_MIN_GRADE, tol = opts.tol || 15;
     if (prof.length < 2) return { climbs: [], useful: 0, total: 0 };
-    const p = smooth(resample(prof, 20), 2);
+    const p = smooth(resample(prof, 20), 1);
     const climbs = [];
     let total = 0;
     for (let i = 1; i < p.length; i++) total += Math.max(0, p[i][1] - p[i - 1][1]);
@@ -144,19 +145,40 @@
     function push(a, b) {
       if (b <= a) return;
       // le vrai pied de la montée : dernier point encore au niveau du creux (ignore le faux plat)
-      for (let k = a; k < b; k++) if (p[k][1] <= p[a][1] + 6) a2 = k;
+      for (let k = a; k < b; k++) if (p[k][1] <= p[a][1] + 3) a2 = k;
       a = Math.max(a, a2);
       const gain = p[b][1] - p[a][1], len = p[b][0] - p[a][0];
       if (gain >= minGain && len > 0 && gain / len >= minGrade) climbs.push({ from: p[a][0], to: p[b][0], gain, len, grade: gain / len });
     }
     return { climbs, useful: climbs.reduce((s, c) => s + c.gain, 0), total };
   }
+  // Analyse complète : D+ utile = montées de 60 m et plus, plus les montées plus courtes
+  // (40 m et plus) répétées au moins 3 fois au même endroit (bloc d'effort).
   function analyse(coords, trackLen, filteredAscend) {
     const prof = profileOf(coords);
     const len = trackLen || prof[prof.length - 1][0];
-    const cl = detectClimbs(prof);
-    const asc = Number.isFinite(filteredAscend) && filteredAscend > 0 ? filteredAscend : cl.total;
-    return { coords, len, asc, useful: cl.useful, climbs: cl.climbs, prof };
+    const raw = detectClimbs(prof, { minGain: REPEAT_MIN_GAIN - 5 });
+    let j = 0;
+    for (const c of raw.climbs) { // position du pied de chaque montée
+      while (j < prof.length - 1 && prof[j][0] < c.from) j++;
+      c.at = { lat: coords[j][1], lng: coords[j][0] };
+    }
+    const groups = [];
+    for (const c of raw.climbs) {
+      const g = groups.find(g => hav(g[0].at, c.at) < 150 && Math.abs(g[0].gain - c.gain) < 0.35 * g[0].gain);
+      if (g) g.push(c); else groups.push([c]);
+    }
+    let block = null;
+    for (const g of groups) {
+      if (g.length >= 3) {
+        g.forEach(c => { c.repeat = true; });
+        const avg = g.reduce((s, c) => s + c.gain, 0) / g.length;
+        if (!block || g.length * avg > block.reps * block.gain) block = { reps: g.length, gain: avg };
+      }
+    }
+    const climbs = raw.climbs.filter(c => c.gain >= CLIMB_MIN_GAIN || c.repeat);
+    const asc = Number.isFinite(filteredAscend) && filteredAscend > 0 ? filteredAscend : raw.total;
+    return { coords, len, asc, useful: climbs.reduce((s, c) => s + c.gain, 0), climbs, block, prof };
   }
 
   // ---------- géométrie des boucles ----------
@@ -186,7 +208,7 @@
     const Hn = Math.max(H, 60);
     const eTot = Math.abs(r.asc - H) / Hn;
     const eUse = Math.abs(r.useful - H) / Hn;
-    const eH = (1 - priority) * eTot + priority * (0.6 * eUse + 0.4 * eTot);
+    const eH = (1 - priority) * eTot + priority * (0.85 * eUse + 0.15 * eTot);
     return eD * 4 + eH * 1.5;
   }
   function verdict(r, D, H, tolKm) {
@@ -196,6 +218,6 @@
     };
   }
 
-  const api = { CLIMB_MIN_GAIN, CLIMB_MIN_GRADE, hav, offset, bearing, lngLatToPx, pxToLngLat, tilesFor, elevAt, findClimbs, profileOf, detectClimbs, analyse, ellipsePerim, loopPoints, climbLoopWaypoints, score, verdict };
+  const api = { CLIMB_MIN_GAIN, CLIMB_MIN_GRADE, REPEAT_MIN_GAIN, hav, offset, bearing, lngLatToPx, pxToLngLat, tilesFor, elevAt, findClimbs, profileOf, detectClimbs, analyse, ellipsePerim, loopPoints, climbLoopWaypoints, score, verdict };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.Engine = api;
 })(typeof self !== 'undefined' ? self : this);
